@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "second-brain-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-08-01",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "kv_namespaces": [
+    {
+      "binding": "OAUTH_KV",
+      // Create with: npx wrangler kv namespace create OAUTH_KV
+      "id": "<your-kv-namespace-id>"
+    }
+  ],
+  "vars": {
+    "OWNER": "your-github-user",
+    "REPO": "your-vault-repo",
+    "BRANCH": "main",
+    "INBOX_PATH": "00-INBOX/Inbox.md",
+    "GOOGLE_ALLOWED_EMAILS": "you@example.com"
+  }
+}

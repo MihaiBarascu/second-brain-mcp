@@ -1,0 +1,16 @@
+# Copy to .dev.vars for local development (wrangler dev). .dev.vars is git-ignored.
+# In production set these with: npx wrangler secret put <NAME>
+
+# Fine-grained GitHub token limited to the vault repository,
+# with "Contents: Read and write" (and "Metadata: Read").
+GITHUB_TOKEN=your-fine-grained-github-token
+
+# Google OAuth client (Google Cloud Console > APIs & Services > Credentials, type "Web application").
+# Authorized redirect URI: https://<your-worker-host>/oauth/google/callback
+GOOGLE_CLIENT_ID=xxxxxxxx.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=xxxxxxxx
+
+# Optional overrides of the values in wrangler.jsonc "vars":
+# OWNER=your-github-user
+# REPO=your-vault-repo
+# GOOGLE_ALLOWED_EMAILS=you@example.com
