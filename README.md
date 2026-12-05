@@ -12,7 +12,7 @@ MCP client (ChatGPT, Claude, Claude Code, Cursor, ...)
    ▼
 Cloudflare Worker
    ├─ @cloudflare/workers-oauth-provider   OAuth 2.1 authorization server (tokens stored in Workers KV)
-   │     └─ /authorize → Google sign-in → email allowlist
+   │     └─ /authorize → consent page → Google sign-in → email allowlist
    └─ Hono + @hono/mcp                     MCP endpoint at /mcp
          │  GitHub REST API (fine-grained token)
          ▼
@@ -21,10 +21,10 @@ GitHub repository with the Obsidian vault  (source of truth)
 
 - **Cloudflare Worker**: stateless. It stores OAuth grants and tokens in a KV namespace and nothing else.
 - **Hono + @hono/mcp**: the MCP server (`@modelcontextprotocol/sdk`) is exposed through the Streamable HTTP transport on `/mcp`.
-- **OAuth**: `workers-oauth-provider` implements the authorization server side (metadata discovery, dynamic client registration, client ID metadata documents, token endpoint, PKCE). The app only handles `/authorize`: it sends the user to Google, checks that the returned email is in `GOOGLE_ALLOWED_EMAILS` and then completes the authorization for the MCP client.
+- **OAuth**: `workers-oauth-provider` implements the authorization server side (metadata discovery, dynamic client registration, client ID metadata documents, token endpoint, PKCE). The app only handles `/authorize`: it shows a consent page, sends the user to Google, checks that the returned email is in `GOOGLE_ALLOWED_EMAILS` and then completes the authorization for the MCP client.
 - **GitHub REST API**: the list of notes comes from the Git tree API; reads and writes use the contents API. There is no cache or local copy.
 
-All code is in [`src/index.ts`](src/index.ts).
+The server is in [`src/index.ts`](src/index.ts); the consent screen and browser binding are in [`src/consent.ts`](src/consent.ts).
 
 ## Tools
 
@@ -44,6 +44,18 @@ All code is in [`src/index.ts`](src/index.ts).
 - The GitHub token should be a fine-grained token limited to the vault repository with `Contents: Read and write`.
 
 The `allow_anywhere` flag is a convention that depends on the client and the model following the tool description; it is not an access control. Access control is the Google allowlist plus the scope of the GitHub token.
+
+## Sign-in security
+
+Client registration is open (any MCP client can register itself, as the MCP spec expects), so a registered client is not trusted by itself. Without extra checks, someone could register a client with their own redirect URI, send you a crafted `/authorize` link and receive a token for your vault as soon as you sign in with Google. The sign-in flow closes that gap:
+
+1. **Consent screen.** `GET /authorize` validates the request, then shows a page with the client's name, client ID, website, the scopes (read and write to the vault) and, most prominently, the exact redirect URI that will receive the token. Every client-supplied string is HTML-escaped; the page loads no external assets and cannot be framed. It is shown for every client, including well-known ones; nothing is auto-approved.
+2. **CSRF protection.** The Approve / Deny form carries a random token that must equal a `__Host-` cookie (HttpOnly, Secure, SameSite=Lax, 10 minutes) and the token stored with the pending request in KV. Comparisons are constant-time. The pending request lives server-side under a one-time id.
+3. **Browser-bound state.** On Approve, the Worker creates the Google `state`, stores the request under it in KV (one-time, 10 minutes) and sets a second `__Host-` cookie with that state. The Google callback is accepted only if the cookie matches `state`, so a Google sign-in link started in someone else's browser cannot complete in yours. Both KV entries are deleted on use and the cookies are cleared at the end.
+4. **Deny** redirects back to the client with `error=access_denied` and the client's `state`, as OAuth requires.
+5. **Identity** is read only from the ID token in Google's token-endpoint response (server to server over TLS), then checked against `GOOGLE_ALLOWED_EMAILS`.
+
+Before pressing Approve, check that you started the connection yourself and that you recognise the redirect address (for example `claude.ai`, `chatgpt.com` or `localhost` for a local client).
 
 ## Why OAuth instead of a Cloudflare Access service token
 
@@ -87,6 +99,7 @@ Requirements: Node.js 20 or newer, a Cloudflare account (the Workers free plan i
 cp .dev.vars.example .dev.vars   # fill in GITHUB_TOKEN, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET
 npm run dev                      # http://localhost:8787, MCP endpoint at /mcp
 npm run typecheck
+npm test                         # unit tests for the consent flow (Node 22.6+)
 ```
 
 You can test it with the MCP Inspector (`npx @modelcontextprotocol/inspector`) pointed at `http://localhost:8787/mcp`.

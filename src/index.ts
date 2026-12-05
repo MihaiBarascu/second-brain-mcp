@@ -17,6 +17,7 @@ import {
   type AuthRequest,
   type OAuthHelpers,
 } from '@cloudflare/workers-oauth-provider'
+import { finishRedirect, showConsent, submitConsent, takeBoundState } from './consent'
 
 export type Env = {
   /** Fine-grained GitHub token with Contents: Read and write on the vault repository. */
@@ -44,7 +45,6 @@ const DEFAULT_INBOX_PATH = '00-INBOX/Inbox.md'
 const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
 const GOOGLE_CALLBACK_PATH = '/oauth/google/callback'
-const STATE_TTL_SECONDS = 600
 
 // Bindings are the same for every request served by this Worker; the MCP tool
 // handlers read them from here.
@@ -276,8 +276,6 @@ app.all('/mcp', async (c) => {
 
 // ------------------------------------------------------------ OAuth with Google
 
-type StoredAuthRequest = AuthRequest
-
 function decodeJwtPayload(jwt: string): { email?: string; email_verified?: boolean; name?: string } | null {
   try {
     const payload = jwt.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
@@ -294,7 +292,7 @@ function allowedEmails(e: Env): string[] {
     .filter(Boolean)
 }
 
-/** /authorize: validate the MCP client's request, then send the user to Google. */
+/** GET /authorize: validate the MCP client's request, then show the consent page. */
 async function handleAuthorize(request: Request, e: Env): Promise<Response> {
   let oauthRequest: AuthRequest
   try {
@@ -313,17 +311,21 @@ async function handleAuthorize(request: Request, e: Env): Promise<Response> {
   const client = await e.OAUTH_PROVIDER.lookupClient(oauthRequest.clientId)
   if (!client) return new Response('Unknown OAuth client', { status: 400 })
 
-  // The pending request is kept server-side and referenced by a one-time state value.
-  const state = crypto.randomUUID()
-  await e.OAUTH_KV.put(`state:${state}`, JSON.stringify(oauthRequest), { expirationTtl: STATE_TTL_SECONDS })
+  // Never go straight to Google: the owner first sees who is asking and where the token goes.
+  return showConsent(e.OAUTH_KV, oauthRequest, client, 'your Second Brain vault')
+}
 
-  const authUrl = new URL(GOOGLE_AUTH_URL)
-  authUrl.searchParams.set('client_id', e.GOOGLE_CLIENT_ID)
-  authUrl.searchParams.set('redirect_uri', new URL(GOOGLE_CALLBACK_PATH, request.url).toString())
-  authUrl.searchParams.set('response_type', 'code')
-  authUrl.searchParams.set('scope', 'openid email')
-  authUrl.searchParams.set('state', state)
-  return Response.redirect(authUrl.toString(), 302)
+/** POST /authorize: the consent form. Approve binds a Google `state` to this browser and redirects to Google. */
+async function handleConsentSubmit(request: Request, e: Env): Promise<Response> {
+  return submitConsent(request, e.OAUTH_KV, (state) => {
+    const authUrl = new URL(GOOGLE_AUTH_URL)
+    authUrl.searchParams.set('client_id', e.GOOGLE_CLIENT_ID)
+    authUrl.searchParams.set('redirect_uri', new URL(GOOGLE_CALLBACK_PATH, request.url).toString())
+    authUrl.searchParams.set('response_type', 'code')
+    authUrl.searchParams.set('scope', 'openid email')
+    authUrl.searchParams.set('state', state)
+    return authUrl.toString()
+  })
 }
 
 /** Google callback: exchange the code, check the allowlist, finish the MCP client's authorization. */
@@ -333,10 +335,9 @@ async function handleGoogleCallback(request: Request, e: Env): Promise<Response>
   const state = url.searchParams.get('state')
   if (!code || !state) return new Response('Missing code or state', { status: 400 })
 
-  const stored = await e.OAUTH_KV.get(`state:${state}`)
-  if (!stored) return new Response('Invalid or expired OAuth state', { status: 400 })
-  await e.OAUTH_KV.delete(`state:${state}`)
-  const oauthRequest = JSON.parse(stored) as StoredAuthRequest
+  // The state must belong to this browser (cookie set on Approve); the KV entry is one-time.
+  const oauthRequest = await takeBoundState(request, e.OAUTH_KV, state)
+  if (oauthRequest instanceof Response) return oauthRequest
 
   const tokenRes = await fetch(GOOGLE_TOKEN_URL, {
     method: 'POST',
@@ -369,7 +370,7 @@ async function handleGoogleCallback(request: Request, e: Env): Promise<Response>
     scope: ['mcp:read', 'mcp:write'],
     props: { email, name: user?.name ?? '' },
   })
-  return Response.redirect(redirectTo, 302)
+  return finishRedirect(redirectTo)
 }
 
 const defaultHandler = {
@@ -379,7 +380,10 @@ const defaultHandler = {
       if (url.pathname === '/') {
         return Response.json({ name: 'second-brain-mcp', mcp: '/mcp', auth: 'OAuth 2.1 (Google sign-in)' })
       }
-      if (url.pathname === '/authorize') return await handleAuthorize(request, e)
+      if (url.pathname === '/authorize') {
+        if (request.method === 'POST') return await handleConsentSubmit(request, e)
+        return await handleAuthorize(request, e)
+      }
       if (url.pathname === GOOGLE_CALLBACK_PATH) return await handleGoogleCallback(request, e)
       return new Response('Not found', { status: 404 })
     } catch (error) {
